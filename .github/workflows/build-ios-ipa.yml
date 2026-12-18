@@ -1,0 +1,140 @@
+# Сборка НЕПОДПИСАННОГО .ipa для установки через SideStore (подпись ставит сам SideStore на телефоне).
+# Запуск вручную: GitHub → Actions → «Build unsigned iOS IPA» → Run workflow.
+# Результат: артефакт «mycode-unsigned-ipa» (внутри MyCode-unsigned.ipa), хранится 14 дней.
+#
+# Файл намеренно не привязан к имени проекта: ту же сборку можно отладить на пустом шаблоне Expo
+# в публичном репозитории (там macOS-минуты бесплатны), а потом перенести сюда.
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Метка macOS-раннера (macos-26 по умолчанию; если нужен Xcode 27 в превью — метка из объявления GitHub)'
+        required: false
+        default: 'macos-26'
+      xcode:
+        description: 'Версия Xcode, например 26.6 или 27.1 (пусто = самая новая из установленных на раннере)'
+        required: false
+        default: ''
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build IPA
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 60
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+      EXPO_NO_GIT_STATUS: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Typecheck (если в проекте есть скрипт typecheck)
+        run: npm run --if-present typecheck
+
+      - name: Fetch Pyodide (если файлов нет в репозитории)
+        run: |
+          if [ -f scripts/fetch-pyodide.ts ] && [ ! -f assets/pyodide/pyodide.asm.wasm ]; then
+            npm run fetch-pyodide
+          else
+            echo "Pyodide уже в репозитории или не нужен — пропускаю"
+          fi
+
+      - name: Select Xcode
+        env:
+          REQUESTED_XCODE: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          echo "Установленные Xcode:"
+          ls -d /Applications/Xcode*.app || true
+          if [ -n "$REQUESTED_XCODE" ]; then
+            APP=$(ls -d /Applications/Xcode_"$REQUESTED_XCODE"*.app 2>/dev/null | sort -V | tail -1 || true)
+          else
+            APP=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          fi
+          if [ -z "$APP" ]; then
+            echo "::error::Не нашёл подходящий Xcode (запрошено: '${REQUESTED_XCODE:-самый новый}'). Укажите версию из списка выше."
+            exit 1
+          fi
+          sudo xcode-select -s "$APP/Contents/Developer"
+          echo "Выбран: $APP"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Generate native iOS project (expo prebuild)
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: pod install
+
+      - name: Build archive (без подписи)
+        run: |
+          set -euo pipefail
+          WORKSPACE=$(ls -d ios/*.xcworkspace | head -1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Workspace: $WORKSPACE, scheme: $SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            archive 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | (command -v xcbeautify >/dev/null && xcbeautify --quieter || cat)
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
+          if [ -z "$APP" ]; then echo "::error::В архиве нет .app"; exit 1; fi
+          echo "Приложение: $APP"
+          rm -rf "$RUNNER_TEMP/ipa" && mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          # Бандл JS обязан быть внутри (иначе приложению понадобится сервер Metro)
+          if [ ! -f "$RUNNER_TEMP/ipa/Payload/$(basename "$APP")/main.jsbundle" ]; then
+            echo "::error::В приложении нет main.jsbundle — собран не Release или бандл не встроен"
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/MyCode-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/MyCode-unsigned.ipa"
+          echo "Содержимое (начало):"
+          unzip -l "$GITHUB_WORKSPACE/MyCode-unsigned.ipa" | head -15
+          echo "Файлы Pyodide и пакета курса в приложении (если они есть в проекте):"
+          unzip -l "$GITHUB_WORKSPACE/MyCode-unsigned.ipa" | grep -iE "\.wasm|python_stdlib|mycodepack" || echo "  (не нашёл — проверьте, что assets включены в бандл)"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: mycode-unsigned-ipa
+          path: MyCode-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log (при ошибке)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
